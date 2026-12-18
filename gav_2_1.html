@@ -73,6 +73,29 @@
             font-size: 15px;
         }
 
+        .queue-status-summary {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 8px;
+            margin-bottom: 15px;
+        }
+
+        .queue-status-card {
+            min-width: 0;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 10px 12px;
+            border-radius: 6px;
+            color: white;
+            font-size: 14px;
+        }
+
+        .queue-status-card.status-active { background: #dc2626; }
+        .queue-status-card.status-inactive { background: #10b981; }
+        .queue-status-card.status-unknown { background: #6b7280; }
+
         h1 { color: #333; margin: 0; }
 
         .queue-select {
@@ -90,6 +113,8 @@
             font-size: 14px;
             text-align: right;
         }
+
+        .last-update.stale { color: #dc2626; }
 
         .current-status-info {
             display: flex;
@@ -192,6 +217,7 @@
             h1 { font-size: 20px; }
             .daily-summary-item { padding: 8px 4px; }
             .daily-summary-value { font-size: 13px; }
+            .queue-status-card { padding: 8px 6px; font-size: 12px; }
             .current-status-info { flex-direction: column; align-items: normal; gap: 10px; font-size: 16px; }
             .current-status-info .status-text { width: 100%; }
             .current-status-info .countdown-text { align-self: flex-end; margin-left: 0; }
@@ -241,6 +267,17 @@
                 </div>
             </div>
 
+            <div class="queue-status-summary" aria-label="Статуси ГАВ і СГАВ">
+                <div id="gavQueueStatus" class="queue-status-card status-unknown">
+                    <span id="gavQueueLabel">ГАВ</span>
+                    <strong id="gavQueueValue">Невідомо</strong>
+                </div>
+                <div id="sgavQueueStatus" class="queue-status-card status-unknown">
+                    <span id="sgavQueueLabel">СГАВ</span>
+                    <strong id="sgavQueueValue">Невідомо</strong>
+                </div>
+            </div>
+
             <div id="currentStatusInfo" class="current-status-info" style="display: none;">
                 <div class="status-text">
                     <span class="status-time" id="currentStatusTime"></span>
@@ -258,8 +295,10 @@
     <script>
     (function() {
         const API_BASE = 'https://off.energy.mk.ua/api/schedule';
+        const OUTAGE_QUEUE_API_BASE = 'https://off.energy.mk.ua/api/outage-queue/by-type';
         const DEFAULT_QUEUE_ID = 22;
         const QUEUE_STORAGE_KEY = 'gav-2.1.selected-queue';
+        const SCHEDULE_CACHE_KEY = 'gav-2.1.schedule-cache.v1';
         const QUEUE_OPTIONS = [
             { id: 14, name: '1.1' },
             { id: 15, name: '1.2' },
@@ -276,21 +315,17 @@
         ];
         const UPDATE_INTERVAL = 60000; // 1 минута
         const REQUEST_TIMEOUT = 10000;
-
-        // Для GitHub Pages (и любых статичных хостингов) лучше сразу использовать публичные CORS-прокси.
-        // Порядок: сначала часто-работающий allorigins, затем codetabs и corsproxy.io в качестве fallback.
-        const CORS_PROXIES = [
-            'https://api.allorigins.win/raw?url=',
-            'https://api.codetabs.com/v1/proxy?quest=',
-            'https://corsproxy.io/?'
-        ];
+        const JINA_PROXY = 'https://r.jina.ai/';
 
         let isLoading = false;
         let updateTimer = null;
         let currentCheckTimer = null;
         let countdownTimer = null;
         let cachedIntervals = [];
+        let cachedGavQueues = [];
+        let cachedSgavQueues = [];
         let selectedQueueId = DEFAULT_QUEUE_ID;
+        let lastSuccessfulFetchAt = null;
 
         // Форматирование времени для графика (HH:MM)
         function formatTimeShort(timeString) {
@@ -306,15 +341,23 @@
             return timeString;
         }
 
-        function getCurrentTime() {
-            const now = new Date();
-            const day = String(now.getDate()).padStart(2, '0');
-            const month = String(now.getMonth() + 1).padStart(2, '0');
-            const year = now.getFullYear();
-            const hours = String(now.getHours()).padStart(2, '0');
-            const minutes = String(now.getMinutes()).padStart(2, '0');
-            const seconds = String(now.getSeconds()).padStart(2, '0');
+        function formatDateTime(date) {
+            const day = String(date.getDate()).padStart(2, '0');
+            const month = String(date.getMonth() + 1).padStart(2, '0');
+            const year = date.getFullYear();
+            const hours = String(date.getHours()).padStart(2, '0');
+            const minutes = String(date.getMinutes()).padStart(2, '0');
+            const seconds = String(date.getSeconds()).padStart(2, '0');
             return `${day}.${month}.${year} ${hours}:${minutes}:${seconds}`;
+        }
+
+        function setLastUpdate(fetchedAt, isStale) {
+            const dateText = fetchedAt
+                ? formatDateTime(new Date(fetchedAt))
+                : 'дані ще не отримувалися';
+            const $lastUpdate = $('#lastUpdate').text(`Останнє оновлення: ${dateText}`);
+            if (isStale) $lastUpdate.addClass('stale');
+            else $lastUpdate.removeClass('stale');
         }
 
         function getCurrentTimeOnly() {
@@ -445,10 +488,6 @@
             $('#dailyPossible').text(formatDailyHours(totals.possible));
         }
 
-        function getProxyUrl(url, proxy) {
-            return proxy + encodeURIComponent(url);
-        }
-
         function isTimeSeriesPayload(payload) {
             return Array.isArray(payload) && payload.every(interval =>
                 interval && typeof interval === 'object' &&
@@ -467,6 +506,15 @@
             );
         }
 
+        function isOutageQueuePayload(payload) {
+            return Array.isArray(payload) && payload.every(queue =>
+                queue && typeof queue === 'object' &&
+                typeof queue.id === 'number' &&
+                typeof queue.name === 'string' &&
+                (queue.enabled === 0 || queue.enabled === 1)
+            );
+        }
+
         function getQueueStatusMap(activeStatuses, queueId) {
             const statusMap = new Map();
             activeStatuses
@@ -479,6 +527,99 @@
                     }
                 });
             return statusMap;
+        }
+
+        function updateQueueTypeStatus(gavQueues, sgavQueues) {
+            const selectedQueue = QUEUE_OPTIONS.find(queue => queue.id === selectedQueueId);
+            if (!selectedQueue) return;
+
+            const [gavQueueName, sgavQueueName] = selectedQueue.name.split('.');
+            updateQueueStatusCard(gavQueues, gavQueueName, 'ГАВ', 'gavQueueStatus', 'gavQueueLabel', 'gavQueueValue');
+            updateQueueStatusCard(sgavQueues, sgavQueueName, 'СГАВ', 'sgavQueueStatus', 'sgavQueueLabel', 'sgavQueueValue');
+        }
+
+        function updateQueueStatusCard(queues, queueName, prefix, cardId, labelId, valueId) {
+            const queue = queues.find(item => item.name === queueName);
+            const isActive = queue && queue.enabled === 1;
+            const statusClass = !queue
+                ? 'status-unknown'
+                : isActive ? 'status-active' : 'status-inactive';
+
+            $(`#${labelId}`).text(`${prefix} ${queueName}`);
+            $(`#${valueId}`).text(queue ? (isActive ? 'Активний' : 'Не активний') : 'Невідомо');
+            $(`#${cardId}`)
+                .removeClass('status-active status-inactive status-unknown')
+                .addClass(statusClass);
+        }
+
+        function readScheduleCache() {
+            let serialized;
+            try {
+                serialized = window.localStorage.getItem(SCHEDULE_CACHE_KEY);
+            } catch (error) {
+                console.error('Could not read cached schedule:', error);
+                return null;
+            }
+            if (!serialized) return null;
+
+            let cache;
+            try {
+                cache = JSON.parse(serialized);
+            } catch (error) {
+                console.error('Could not parse cached schedule:', error);
+                return null;
+            }
+
+            const gavQueues = cache && cache.gavQueues !== undefined ? cache.gavQueues : [];
+            const sgavQueues = cache && cache.sgavQueues !== undefined ? cache.sgavQueues : [];
+            if (!cache || cache.version !== 1 ||
+                !isTimeSeriesPayload(cache.timeSeries) ||
+                !isActiveStatusesPayload(cache.activeStatuses) ||
+                !isOutageQueuePayload(gavQueues) ||
+                !isOutageQueuePayload(sgavQueues) ||
+                typeof cache.fetchedAt !== 'string' ||
+                !Number.isFinite(Date.parse(cache.fetchedAt))) {
+                console.warn('Ignoring invalid cached schedule');
+                return null;
+            }
+
+            return { ...cache, gavQueues, sgavQueues };
+        }
+
+        function saveScheduleCache(timeSeries, activeStatuses, gavQueues, sgavQueues, fetchedAt) {
+            try {
+                window.localStorage.setItem(SCHEDULE_CACHE_KEY, JSON.stringify({
+                    version: 1,
+                    fetchedAt,
+                    timeSeries,
+                    activeStatuses,
+                    gavQueues,
+                    sgavQueues
+                }));
+            } catch (error) {
+                console.error('Could not save schedule cache:', error);
+            }
+        }
+
+        function renderScheduleData(timeSeries, activeStatuses, gavQueues = [], sgavQueues = []) {
+            cachedGavQueues = gavQueues;
+            cachedSgavQueues = sgavQueues;
+            const statusMap = getQueueStatusMap(activeStatuses, selectedQueueId);
+            let intervals = timeSeries.map(interval => ({
+                ids: [interval.id],
+                start: interval.start,
+                end: interval.end,
+                status: statusMap.get(interval.id) || null
+            }));
+
+            intervals.sort((a, b) => compareTime(a.start, b.start));
+            intervals = mergeIntervals(intervals);
+            cachedIntervals = intervals;
+
+            updateQueueTypeStatus(cachedGavQueues, cachedSgavQueues);
+            updateDailySummary(intervals);
+            displayIntervals(intervals);
+            updateCurrentIntervals();
         }
 
         function initializeQueueSelector() {
@@ -515,6 +656,7 @@
                 cachedIntervals = [];
                 $('#timeline').empty();
                 $('#currentStatusInfo').hide();
+                updateQueueTypeStatus(cachedGavQueues, cachedSgavQueues);
                 updateDailySummary(cachedIntervals);
                 loadSchedule();
             });
@@ -529,7 +671,18 @@
                     cache: 'no-store'
                 });
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                const payload = await response.json();
+                let payload;
+                if (url.startsWith(JINA_PROXY)) {
+                    const responseText = await response.text();
+                    const markerIndex = responseText.indexOf('Markdown Content:');
+                    const contentStart = responseText.indexOf('\n', markerIndex);
+                    if (markerIndex === -1 || contentStart === -1) {
+                        throw new Error('Proxy response is missing JSON content');
+                    }
+                    payload = JSON.parse(responseText.slice(contentStart + 1).trim());
+                } else {
+                    payload = await response.json();
+                }
                 if (!validatePayload(payload)) throw new Error('Invalid response format');
                 return payload;
             } finally {
@@ -541,7 +694,7 @@
             let lastError = null;
             const sources = [
                 url,
-                ...CORS_PROXIES.map(proxy => getProxyUrl(url, proxy)),
+                `${JINA_PROXY}${url}`
             ];
             for (const source of sources) {
                 try {
@@ -552,6 +705,19 @@
                 }
             }
             throw new Error(`Could not load ${dataName}: ${lastError.message}`);
+        }
+
+        async function fetchQueueStatusData(type, dataName, fallbackQueues) {
+            try {
+                return await fetchJsonWithCors(
+                    `${OUTAGE_QUEUE_API_BASE}/${type}`,
+                    isOutageQueuePayload,
+                    dataName
+                );
+            } catch (error) {
+                console.error(`Could not refresh ${dataName}:`, error);
+                return fallbackQueues;
+            }
         }
 
         function compareTime(time1, time2) {
@@ -630,36 +796,39 @@
             }
 
             try {
-                const [timeSeries, activeStatuses] = await Promise.all([
+                const [timeSeries, activeStatuses, gavQueues, sgavQueues] = await Promise.all([
                     fetchJsonWithCors(`${API_BASE}/time-series`, isTimeSeriesPayload, 'schedule'),
-                    fetchJsonWithCors(`${API_BASE}/active`, isActiveStatusesPayload, 'active statuses')
+                    fetchJsonWithCors(`${API_BASE}/active`, isActiveStatusesPayload, 'active statuses'),
+                    fetchQueueStatusData(1, 'GAV queue statuses', cachedGavQueues),
+                    fetchQueueStatusData(2, 'SGAV queue statuses', cachedSgavQueues)
                 ]);
 
-                const statusMap = getQueueStatusMap(activeStatuses, selectedQueueId);
-
-                let intervals = timeSeries.map(interval => ({
-                    ids: [interval.id],
-                    start: interval.start,
-                    end: interval.end,
-                    status: statusMap.get(interval.id) || null
-                }));
-
-                intervals.sort((a, b) => compareTime(a.start, b.start));
-                intervals = mergeIntervals(intervals);
-
-                cachedIntervals = intervals;
-
-                updateDailySummary(intervals);
-                displayIntervals(intervals);
-                updateCurrentIntervals();
-
-                // update lastUpdate to the time of successful response (now)
-                $('#lastUpdate').text(`Останнє оновлення: ${getCurrentTime()}`);
+                const fetchedAt = new Date().toISOString();
+                saveScheduleCache(timeSeries, activeStatuses, gavQueues, sgavQueues, fetchedAt);
+                lastSuccessfulFetchAt = fetchedAt;
+                renderScheduleData(timeSeries, activeStatuses, gavQueues, sgavQueues);
+                setLastUpdate(fetchedAt, false);
 
             } catch (error) {
                 console.error('Помилка:', error);
-                $errorDiv.html(`<div class="error">Помилка при завантаженні даних: ${error.message}. Спробуйте оновити сторінку.</div>`);
-                if (cachedIntervals.length === 0) $('#timeline').empty();
+                const cachedSchedule = readScheduleCache();
+                if (cachedSchedule) {
+                    lastSuccessfulFetchAt = cachedSchedule.fetchedAt;
+                    renderScheduleData(
+                        cachedSchedule.timeSeries,
+                        cachedSchedule.activeStatuses,
+                        cachedSchedule.gavQueues,
+                        cachedSchedule.sgavQueues
+                    );
+                }
+
+                const hasFallbackData = Boolean(cachedSchedule) || cachedIntervals.length > 0;
+                const fallbackMessage = hasFallbackData
+                    ? ' Показано останні збережені дані.'
+                    : ' Збережених даних ще немає.';
+                setLastUpdate(cachedSchedule?.fetchedAt || lastSuccessfulFetchAt, true);
+                $errorDiv.html(`<div class="error">Помилка при завантаженні даних: ${error.message}.${fallbackMessage}</div>`);
+                if (!hasFallbackData) $('#timeline').empty();
             } finally {
                 isLoading = false;
             }
@@ -716,6 +885,18 @@
         // Инициализация
         $(document).ready(function() {
             initializeQueueSelector();
+            const cachedSchedule = readScheduleCache();
+            if (cachedSchedule) {
+                lastSuccessfulFetchAt = cachedSchedule.fetchedAt;
+                renderScheduleData(
+                    cachedSchedule.timeSeries,
+                    cachedSchedule.activeStatuses,
+                    cachedSchedule.gavQueues,
+                    cachedSchedule.sgavQueues
+                );
+                setLastUpdate(cachedSchedule.fetchedAt, true);
+            }
+
             // первая загрузка
             loadSchedule();
 
